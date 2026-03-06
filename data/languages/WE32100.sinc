@@ -1,0 +1,1416 @@
+# WE 32100 SLEIGH specification
+# Built from: SIMH 3B2 emulator (open-simh/simh) and MAME disassembler,
+# cross-checked against WE 32100 Microprocessor Information Manual (AT&T, Jan 1985)
+
+define alignment=1;
+
+define space ram      type=ram_space      size=4 default;
+define space register type=register_space  size=4;
+
+define register offset=0x0 size=4
+  [ r0 r1 r2 r3 r4 r5 r6 r7 r8 fp ap psw sp pcbp isp pc ];
+
+# =====================================================================
+# Token definitions
+# =====================================================================
+# The WE32100 is big-endian for data memory, but operand descriptor
+# immediates/displacements in the instruction stream are LITTLE-ENDIAN.
+# We define endian=big and extract LE values by accessing individual
+# bytes within BE tokens.
+
+# Opcode byte
+define token opbyte (8)
+  op      = (0, 7)
+  op67    = (6, 7)
+  op25    = (2, 5)
+  op1     = (1, 1)
+  op0     = (0, 0)
+;
+
+# Operand descriptor byte
+define token desc (8)
+  dm      = (4, 7)       # addressing mode
+  dr      = (0, 3)       # register (attached to register names)
+  drn     = (0, 3)       # register number (raw, for constraints)
+  doff    = (0, 3)       # FP/AP short offset for display (same bits as drn)
+  dlit    = (0, 7)       # full byte for positive literal display
+  dlits   = (0, 7) signed # signed byte for negative literal display
+;
+
+# Byte data (after descriptor: byte immediate, byte displacement)
+define token bdata (8)
+  bd      = (0, 7)
+  bds     = (0, 7) signed
+;
+
+# 16-bit data (LE in instruction stream)
+# In BE token: bits 15-8 = first byte (LE low), bits 7-0 = second byte (LE high)
+define token hdata (16)
+  hd_lo   = (8, 15)
+  hd_hi   = (0, 7)
+  hd_hi_s = (0, 7) signed
+;
+
+# 32-bit data (LE in instruction stream)
+# In BE token: bits 31-24=B0(LE low), 23-16=B1, 15-8=B2, 7-0=B3(LE high)
+define token wdata (32)
+  wd_b0   = (24, 31)
+  wd_b1   = (16, 23)
+  wd_b2   = (8, 15)
+  wd_b3   = (0, 7)
+;
+
+# Second opcode byte (for 0x30xx two-byte opcodes)
+define token op2byte (8)
+  op2     = (0, 7)
+;
+
+# Expanded operand type: real descriptor byte after type marker
+define token edesc (8)
+  edm     = (4, 7)       # addressing mode
+  edr     = (0, 3)       # register (attached to register names)
+  edrn    = (0, 3)       # register number (raw, for constraints)
+  edoff   = (0, 3)       # FP/AP short offset for display
+  edlit   = (0, 7)       # full byte for positive literal display
+  edlits  = (0, 7) signed # signed byte for negative literal display
+;
+
+# Byte data after expanded descriptor
+define token ebdata (8)
+  ebd     = (0, 7)
+  ebds    = (0, 7) signed
+;
+
+# 16-bit data after expanded descriptor (LE in instruction stream)
+define token ehdata (16)
+  ehd_lo   = (8, 15)
+  ehd_hi   = (0, 7)
+  ehd_hi_s = (0, 7) signed
+;
+
+# 32-bit data after expanded descriptor (LE in instruction stream)
+define token ewdata (32)
+  ewd_b0  = (24, 31)
+  ewd_b1  = (16, 23)
+  ewd_b2  = (8, 15)
+  ewd_b3  = (0, 7)
+;
+
+# SPOP coprocessor ID word (LE 32-bit)
+define token copdata (32)
+  cop_b0  = (24, 31)
+  cop_b1  = (16, 23)
+  cop_b2  = (8, 15)
+  cop_b3  = (0, 7)
+;
+
+attach variables [ dr ]
+  [ r0 r1 r2 r3 r4 r5 r6 r7 r8 fp ap psw sp pcbp isp pc ];
+
+attach variables [ edr ]
+  [ r0 r1 r2 r3 r4 r5 r6 r7 r8 fp ap psw sp pcbp isp pc ];
+
+# =====================================================================
+# PSW condition code flag definitions (bits 18-21 of PSW register)
+# =====================================================================
+@define Cflag "psw[18,1]"
+@define Vflag "psw[19,1]"
+@define Zflag "psw[20,1]"
+@define Nflag "psw[21,1]"
+
+# =====================================================================
+# Flag-setting macros
+# =====================================================================
+
+# Case 1: after logical ops (AND, OR, XOR, BIT, CLR, MOV, MCOM)
+macro setflags_logic(val) {
+  $(Nflag) = (val s< 0);
+  $(Zflag) = (val == 0);
+  $(Cflag) = 0;
+  $(Vflag) = 0;
+}
+
+# Case 2: after add/sub/cmp/inc/dec
+macro setflags_arith(val) {
+  $(Nflag) = (val s< 0);
+  $(Zflag) = (val == 0);
+  # C and V should be set properly but approximated here
+  $(Cflag) = 0;
+  $(Vflag) = 0;
+}
+
+# Case 3: after shifts
+macro setflags_shift(val) {
+  $(Nflag) = (val s< 0);
+  $(Zflag) = (val == 0);
+  $(Cflag) = 0;
+  $(Vflag) = 0;
+}
+
+# =====================================================================
+# Addressing mode subtables
+# =====================================================================
+# Three variants needed:
+#   src  - source operand (all modes including literals/immediates)
+#   dst  - destination operand (excludes literals/immediates)
+#   ea   - effective address (exports address, not value)
+
+# ----- POSITIVE LITERAL (modes 0-3): source only -----
+# Descriptor byte encodes the literal value directly (0x00-0x3F = 0-63)
+src: "&"^dlit is (dm=0 | dm=1 | dm=2 | dm=3) & dlit
+{
+  local tmp:4 = dlit;
+  export *[const]:4 tmp;
+}
+
+# ----- NEGATIVE LITERAL (mode 15): source only -----
+# 0xF0-0xFF = -16 to -1
+src: "&"^dlits is dm=15 & dlits
+{
+  local tmp:4 = dlits;
+  export *[const]:4 tmp;
+}
+
+# ----- REGISTER (mode 4, reg 0-14): src and dst -----
+src: "%"^dr is dm=4 & dr & drn!=15 { export dr; }
+dst: "%"^dr is dm=4 & dr & drn!=15 { export dr; }
+
+# ----- WORD IMMEDIATE (mode 4, reg 15): source only -----
+src: "&"^val is dm=4 & drn=15; wd_b0 & wd_b1 & wd_b2 & wd_b3
+  [ val = wd_b0 | (wd_b1 << 8) | (wd_b2 << 16) | (wd_b3 << 24); ]
+{
+  local tmp:4 = val;
+  export *[const]:4 tmp;
+}
+
+# ----- REGISTER DEFERRED (mode 5, reg 0-10, 12-14): src, dst, ea -----
+src: "("^"%"^dr^")" is dm=5 & dr & drn!=11 & drn!=15
+{
+  export *:4 dr;
+}
+dst: "("^"%"^dr^")" is dm=5 & dr & drn!=11 & drn!=15
+{
+  export *:4 dr;
+}
+ea: "("^"%"^dr^")" is dm=5 & dr & drn!=11 & drn!=15
+{
+  export dr;
+}
+
+# ----- HALFWORD IMMEDIATE (mode 5, reg 15): source only -----
+src: "&"^val is dm=5 & drn=15; hd_lo & hd_hi
+  [ val = hd_lo | (hd_hi << 8); ]
+{
+  local tmp:4 = val;
+  export *[const]:4 tmp;
+}
+
+# ----- FP SHORT OFFSET (mode 6, reg 0-14): src, dst, ea -----
+# 'doff' field is 0-14, used as a small signed offset from FP
+src: doff^"(%fp)" is dm=6 & doff & drn!=15
+{
+  local off:4 = sext(doff:1);
+  local addr:4 = fp + off;
+  export *:4 addr;
+}
+dst: doff^"(%fp)" is dm=6 & doff & drn!=15
+{
+  local off:4 = sext(doff:1);
+  local addr:4 = fp + off;
+  export *:4 addr;
+}
+ea: doff^"(%fp)" is dm=6 & doff & drn!=15
+{
+  local off:4 = sext(doff:1);
+  local addr:4 = fp + off;
+  export addr;
+}
+
+# ----- BYTE IMMEDIATE (mode 6, reg 15): source only -----
+src: "&"^bd is dm=6 & drn=15; bd
+{
+  local tmp:4 = zext(bd:1);
+  export *[const]:4 tmp;
+}
+
+# ----- AP SHORT OFFSET (mode 7, reg 0-14): src, dst, ea -----
+# 'doff' field is 0-14, used as a small signed offset from AP
+src: doff^"(%ap)" is dm=7 & doff & drn!=15
+{
+  local off:4 = sext(doff:1);
+  local addr:4 = ap + off;
+  export *:4 addr;
+}
+dst: doff^"(%ap)" is dm=7 & doff & drn!=15
+{
+  local off:4 = sext(doff:1);
+  local addr:4 = ap + off;
+  export *:4 addr;
+}
+ea: doff^"(%ap)" is dm=7 & doff & drn!=15
+{
+  local off:4 = sext(doff:1);
+  local addr:4 = ap + off;
+  export addr;
+}
+
+# ----- ABSOLUTE (mode 7, reg 15): src, dst, ea -----
+src: "$"^val is dm=7 & drn=15; wd_b0 & wd_b1 & wd_b2 & wd_b3
+  [ val = wd_b0 | (wd_b1 << 8) | (wd_b2 << 16) | (wd_b3 << 24); ]
+{
+  export *:4 val;
+}
+dst: "$"^val is dm=7 & drn=15; wd_b0 & wd_b1 & wd_b2 & wd_b3
+  [ val = wd_b0 | (wd_b1 << 8) | (wd_b2 << 16) | (wd_b3 << 24); ]
+{
+  export *:4 val;
+}
+ea: "$"^val is dm=7 & drn=15; wd_b0 & wd_b1 & wd_b2 & wd_b3
+  [ val = wd_b0 | (wd_b1 << 8) | (wd_b2 << 16) | (wd_b3 << 24); ]
+{
+  export *[const]:4 val;
+}
+
+# ----- WORD DISPLACEMENT (mode 8, reg != 11): src, dst, ea -----
+src: val^"("^"%"^dr^")" is dm=8 & dr & drn!=11; wd_b0 & wd_b1 & wd_b2 & wd_b3
+  [ val = wd_b0 | (wd_b1 << 8) | (wd_b2 << 16) | (wd_b3 << 24); ]
+{
+  local addr:4 = dr + val;
+  export *:4 addr;
+}
+dst: val^"("^"%"^dr^")" is dm=8 & dr & drn!=11; wd_b0 & wd_b1 & wd_b2 & wd_b3
+  [ val = wd_b0 | (wd_b1 << 8) | (wd_b2 << 16) | (wd_b3 << 24); ]
+{
+  local addr:4 = dr + val;
+  export *:4 addr;
+}
+ea: val^"("^"%"^dr^")" is dm=8 & dr & drn!=11; wd_b0 & wd_b1 & wd_b2 & wd_b3
+  [ val = wd_b0 | (wd_b1 << 8) | (wd_b2 << 16) | (wd_b3 << 24); ]
+{
+  local addr:4 = dr + val;
+  export addr;
+}
+
+# ----- WORD DISPLACEMENT DEFERRED (mode 9, reg != 11): src, dst, ea -----
+src: "*"^val^"("^"%"^dr^")" is dm=9 & dr & drn!=11; wd_b0 & wd_b1 & wd_b2 & wd_b3
+  [ val = wd_b0 | (wd_b1 << 8) | (wd_b2 << 16) | (wd_b3 << 24); ]
+{
+  local addr:4 = dr + val;
+  local ptr:4 = *:4 addr;
+  export *:4 ptr;
+}
+dst: "*"^val^"("^"%"^dr^")" is dm=9 & dr & drn!=11; wd_b0 & wd_b1 & wd_b2 & wd_b3
+  [ val = wd_b0 | (wd_b1 << 8) | (wd_b2 << 16) | (wd_b3 << 24); ]
+{
+  local addr:4 = dr + val;
+  local ptr:4 = *:4 addr;
+  export *:4 ptr;
+}
+ea: "*"^val^"("^"%"^dr^")" is dm=9 & dr & drn!=11; wd_b0 & wd_b1 & wd_b2 & wd_b3
+  [ val = wd_b0 | (wd_b1 << 8) | (wd_b2 << 16) | (wd_b3 << 24); ]
+{
+  local addr:4 = dr + val;
+  local ptr:4 = *:4 addr;
+  export ptr;
+}
+
+# ----- HALFWORD DISPLACEMENT (mode 10, reg != 11): src, dst, ea -----
+src: val^"("^"%"^dr^")" is dm=10 & dr & drn!=11; hd_lo & hd_hi_s
+  [ val = hd_lo | (hd_hi_s << 8); ]
+{
+  local addr:4 = dr + val;
+  export *:4 addr;
+}
+dst: val^"("^"%"^dr^")" is dm=10 & dr & drn!=11; hd_lo & hd_hi_s
+  [ val = hd_lo | (hd_hi_s << 8); ]
+{
+  local addr:4 = dr + val;
+  export *:4 addr;
+}
+ea: val^"("^"%"^dr^")" is dm=10 & dr & drn!=11; hd_lo & hd_hi_s
+  [ val = hd_lo | (hd_hi_s << 8); ]
+{
+  local addr:4 = dr + val;
+  export addr;
+}
+
+# ----- HALFWORD DISPLACEMENT DEFERRED (mode 11, reg != 11): src, dst, ea -----
+src: "*"^val^"("^"%"^dr^")" is dm=11 & dr & drn!=11; hd_lo & hd_hi_s
+  [ val = hd_lo | (hd_hi_s << 8); ]
+{
+  local addr:4 = dr + val;
+  local ptr:4 = *:4 addr;
+  export *:4 ptr;
+}
+dst: "*"^val^"("^"%"^dr^")" is dm=11 & dr & drn!=11; hd_lo & hd_hi_s
+  [ val = hd_lo | (hd_hi_s << 8); ]
+{
+  local addr:4 = dr + val;
+  local ptr:4 = *:4 addr;
+  export *:4 ptr;
+}
+ea: "*"^val^"("^"%"^dr^")" is dm=11 & dr & drn!=11; hd_lo & hd_hi_s
+  [ val = hd_lo | (hd_hi_s << 8); ]
+{
+  local addr:4 = dr + val;
+  local ptr:4 = *:4 addr;
+  export ptr;
+}
+
+# ----- BYTE DISPLACEMENT (mode 12, reg != 11): src, dst, ea -----
+src: bds^"("^"%"^dr^")" is dm=12 & dr & drn!=11; bds
+{
+  local disp:4 = sext(bds:1);
+  local addr:4 = dr + disp;
+  export *:4 addr;
+}
+dst: bds^"("^"%"^dr^")" is dm=12 & dr & drn!=11; bds
+{
+  local disp:4 = sext(bds:1);
+  local addr:4 = dr + disp;
+  export *:4 addr;
+}
+ea: bds^"("^"%"^dr^")" is dm=12 & dr & drn!=11; bds
+{
+  local disp:4 = sext(bds:1);
+  local addr:4 = dr + disp;
+  export addr;
+}
+
+# ----- BYTE DISPLACEMENT DEFERRED (mode 13, reg != 11): src, dst, ea -----
+src: "*"^bds^"("^"%"^dr^")" is dm=13 & dr & drn!=11; bds
+{
+  local disp:4 = sext(bds:1);
+  local addr:4 = dr + disp;
+  local ptr:4 = *:4 addr;
+  export *:4 ptr;
+}
+dst: "*"^bds^"("^"%"^dr^")" is dm=13 & dr & drn!=11; bds
+{
+  local disp:4 = sext(bds:1);
+  local addr:4 = dr + disp;
+  local ptr:4 = *:4 addr;
+  export *:4 ptr;
+}
+ea: "*"^bds^"("^"%"^dr^")" is dm=13 & dr & drn!=11; bds
+{
+  local disp:4 = sext(bds:1);
+  local addr:4 = dr + disp;
+  local ptr:4 = *:4 addr;
+  export ptr;
+}
+
+# ----- ABSOLUTE DEFERRED (mode 14, reg 15): src, dst, ea -----
+src: "*$"^val is dm=14 & drn=15; wd_b0 & wd_b1 & wd_b2 & wd_b3
+  [ val = wd_b0 | (wd_b1 << 8) | (wd_b2 << 16) | (wd_b3 << 24); ]
+{
+  local addr:4 = val;
+  local ptr:4 = *:4 addr;
+  export *:4 ptr;
+}
+dst: "*$"^val is dm=14 & drn=15; wd_b0 & wd_b1 & wd_b2 & wd_b3
+  [ val = wd_b0 | (wd_b1 << 8) | (wd_b2 << 16) | (wd_b3 << 24); ]
+{
+  local addr:4 = val;
+  local ptr:4 = *:4 addr;
+  export *:4 ptr;
+}
+ea: "*$"^val is dm=14 & drn=15; wd_b0 & wd_b1 & wd_b2 & wd_b3
+  [ val = wd_b0 | (wd_b1 << 8) | (wd_b2 << 16) | (wd_b3 << 24); ]
+{
+  local addr:4 = val;
+  local ptr:4 = *:4 addr;
+  export ptr;
+}
+
+# =====================================================================
+# Expanded operand type (mode 14, reg 0-7)
+# =====================================================================
+# The expanded type marker byte (dm=14, drn=0,2,3,4,6,7) is followed by
+# a real descriptor byte that specifies the actual addressing mode.
+# Type names: 0=uword, 2=uhalf, 3=ubyte, 4=sword, 6=shalf, 7=sbyte
+
+# Expanded source subtable: handles the real descriptor after the type marker
+esrc: "&"^edlit is (edm=0 | edm=1 | edm=2 | edm=3) & edlit
+{
+  local tmp:4 = edlit;
+  export *[const]:4 tmp;
+}
+
+esrc: "&"^edlits is edm=15 & edlits
+{
+  local tmp:4 = edlits;
+  export *[const]:4 tmp;
+}
+
+esrc: "%"^edr is edm=4 & edr & edrn!=15 { export edr; }
+
+esrc: "&"^eval is edm=4 & edrn=15; ewd_b0 & ewd_b1 & ewd_b2 & ewd_b3
+  [ eval = ewd_b0 | (ewd_b1 << 8) | (ewd_b2 << 16) | (ewd_b3 << 24); ]
+{
+  local tmp:4 = eval;
+  export *[const]:4 tmp;
+}
+
+esrc: "("^"%"^edr^")" is edm=5 & edr & edrn!=11 & edrn!=15
+{
+  export *:4 edr;
+}
+
+esrc: "&"^eval is edm=5 & edrn=15; ehd_lo & ehd_hi
+  [ eval = ehd_lo | (ehd_hi << 8); ]
+{
+  local tmp:4 = eval;
+  export *[const]:4 tmp;
+}
+
+esrc: edoff^"(%fp)" is edm=6 & edoff & edrn!=15
+{
+  local off:4 = sext(edoff:1);
+  local addr:4 = fp + off;
+  export *:4 addr;
+}
+
+esrc: "&"^ebd is edm=6 & edrn=15; ebd
+{
+  local tmp:4 = zext(ebd:1);
+  export *[const]:4 tmp;
+}
+
+esrc: edoff^"(%ap)" is edm=7 & edoff & edrn!=15
+{
+  local off:4 = sext(edoff:1);
+  local addr:4 = ap + off;
+  export *:4 addr;
+}
+
+esrc: "$"^eval is edm=7 & edrn=15; ewd_b0 & ewd_b1 & ewd_b2 & ewd_b3
+  [ eval = ewd_b0 | (ewd_b1 << 8) | (ewd_b2 << 16) | (ewd_b3 << 24); ]
+{
+  export *:4 eval;
+}
+
+esrc: eval^"("^"%"^edr^")" is edm=8 & edr & edrn!=11; ewd_b0 & ewd_b1 & ewd_b2 & ewd_b3
+  [ eval = ewd_b0 | (ewd_b1 << 8) | (ewd_b2 << 16) | (ewd_b3 << 24); ]
+{
+  local addr:4 = edr + eval;
+  export *:4 addr;
+}
+
+esrc: "*"^eval^"("^"%"^edr^")" is edm=9 & edr & edrn!=11; ewd_b0 & ewd_b1 & ewd_b2 & ewd_b3
+  [ eval = ewd_b0 | (ewd_b1 << 8) | (ewd_b2 << 16) | (ewd_b3 << 24); ]
+{
+  local addr:4 = edr + eval;
+  local ptr:4 = *:4 addr;
+  export *:4 ptr;
+}
+
+esrc: eval^"("^"%"^edr^")" is edm=10 & edr & edrn!=11; ehd_lo & ehd_hi_s
+  [ eval = ehd_lo | (ehd_hi_s << 8); ]
+{
+  local addr:4 = edr + eval;
+  export *:4 addr;
+}
+
+esrc: "*"^eval^"("^"%"^edr^")" is edm=11 & edr & edrn!=11; ehd_lo & ehd_hi_s
+  [ eval = ehd_lo | (ehd_hi_s << 8); ]
+{
+  local addr:4 = edr + eval;
+  local ptr:4 = *:4 addr;
+  export *:4 ptr;
+}
+
+esrc: ebds^"("^"%"^edr^")" is edm=12 & edr & edrn!=11; ebds
+{
+  local disp:4 = sext(ebds:1);
+  local addr:4 = edr + disp;
+  export *:4 addr;
+}
+
+esrc: "*"^ebds^"("^"%"^edr^")" is edm=13 & edr & edrn!=11; ebds
+{
+  local disp:4 = sext(ebds:1);
+  local addr:4 = edr + disp;
+  local ptr:4 = *:4 addr;
+  export *:4 ptr;
+}
+
+esrc: "*$"^eval is edm=14 & edrn=15; ewd_b0 & ewd_b1 & ewd_b2 & ewd_b3
+  [ eval = ewd_b0 | (ewd_b1 << 8) | (ewd_b2 << 16) | (ewd_b3 << 24); ]
+{
+  local addr:4 = eval;
+  local ptr:4 = *:4 addr;
+  export *:4 ptr;
+}
+
+# Expanded destination subtable (no literals/immediates)
+edst: "%"^edr is edm=4 & edr & edrn!=15 { export edr; }
+
+edst: "("^"%"^edr^")" is edm=5 & edr & edrn!=11 & edrn!=15
+{
+  export *:4 edr;
+}
+
+edst: edoff^"(%fp)" is edm=6 & edoff & edrn!=15
+{
+  local off:4 = sext(edoff:1);
+  local addr:4 = fp + off;
+  export *:4 addr;
+}
+
+edst: edoff^"(%ap)" is edm=7 & edoff & edrn!=15
+{
+  local off:4 = sext(edoff:1);
+  local addr:4 = ap + off;
+  export *:4 addr;
+}
+
+edst: "$"^eval is edm=7 & edrn=15; ewd_b0 & ewd_b1 & ewd_b2 & ewd_b3
+  [ eval = ewd_b0 | (ewd_b1 << 8) | (ewd_b2 << 16) | (ewd_b3 << 24); ]
+{
+  export *:4 eval;
+}
+
+edst: eval^"("^"%"^edr^")" is edm=8 & edr & edrn!=11; ewd_b0 & ewd_b1 & ewd_b2 & ewd_b3
+  [ eval = ewd_b0 | (ewd_b1 << 8) | (ewd_b2 << 16) | (ewd_b3 << 24); ]
+{
+  local addr:4 = edr + eval;
+  export *:4 addr;
+}
+
+edst: "*"^eval^"("^"%"^edr^")" is edm=9 & edr & edrn!=11; ewd_b0 & ewd_b1 & ewd_b2 & ewd_b3
+  [ eval = ewd_b0 | (ewd_b1 << 8) | (ewd_b2 << 16) | (ewd_b3 << 24); ]
+{
+  local addr:4 = edr + eval;
+  local ptr:4 = *:4 addr;
+  export *:4 ptr;
+}
+
+edst: eval^"("^"%"^edr^")" is edm=10 & edr & edrn!=11; ehd_lo & ehd_hi_s
+  [ eval = ehd_lo | (ehd_hi_s << 8); ]
+{
+  local addr:4 = edr + eval;
+  export *:4 addr;
+}
+
+edst: "*"^eval^"("^"%"^edr^")" is edm=11 & edr & edrn!=11; ehd_lo & ehd_hi_s
+  [ eval = ehd_lo | (ehd_hi_s << 8); ]
+{
+  local addr:4 = edr + eval;
+  local ptr:4 = *:4 addr;
+  export *:4 ptr;
+}
+
+edst: ebds^"("^"%"^edr^")" is edm=12 & edr & edrn!=11; ebds
+{
+  local disp:4 = sext(ebds:1);
+  local addr:4 = edr + disp;
+  export *:4 addr;
+}
+
+edst: "*"^ebds^"("^"%"^edr^")" is edm=13 & edr & edrn!=11; ebds
+{
+  local disp:4 = sext(ebds:1);
+  local addr:4 = edr + disp;
+  local ptr:4 = *:4 addr;
+  export *:4 ptr;
+}
+
+edst: "*$"^eval is edm=14 & edrn=15; ewd_b0 & ewd_b1 & ewd_b2 & ewd_b3
+  [ eval = ewd_b0 | (ewd_b1 << 8) | (ewd_b2 << 16) | (ewd_b3 << 24); ]
+{
+  local addr:4 = eval;
+  local ptr:4 = *:4 addr;
+  export *:4 ptr;
+}
+
+# Expanded EA subtable
+eea: "("^"%"^edr^")" is edm=5 & edr & edrn!=11 & edrn!=15 { export edr; }
+
+eea: edoff^"(%fp)" is edm=6 & edoff & edrn!=15
+{
+  local off:4 = sext(edoff:1);
+  local addr:4 = fp + off;
+  export addr;
+}
+
+eea: edoff^"(%ap)" is edm=7 & edoff & edrn!=15
+{
+  local off:4 = sext(edoff:1);
+  local addr:4 = ap + off;
+  export addr;
+}
+
+eea: "$"^eval is edm=7 & edrn=15; ewd_b0 & ewd_b1 & ewd_b2 & ewd_b3
+  [ eval = ewd_b0 | (ewd_b1 << 8) | (ewd_b2 << 16) | (ewd_b3 << 24); ]
+{
+  export *[const]:4 eval;
+}
+
+eea: eval^"("^"%"^edr^")" is edm=8 & edr & edrn!=11; ewd_b0 & ewd_b1 & ewd_b2 & ewd_b3
+  [ eval = ewd_b0 | (ewd_b1 << 8) | (ewd_b2 << 16) | (ewd_b3 << 24); ]
+{
+  local addr:4 = edr + eval;
+  export addr;
+}
+
+eea: eval^"("^"%"^edr^")" is edm=10 & edr & edrn!=11; ehd_lo & ehd_hi_s
+  [ eval = ehd_lo | (ehd_hi_s << 8); ]
+{
+  local addr:4 = edr + eval;
+  export addr;
+}
+
+eea: ebds^"("^"%"^edr^")" is edm=12 & edr & edrn!=11; ebds
+{
+  local disp:4 = sext(ebds:1);
+  local addr:4 = edr + disp;
+  export addr;
+}
+
+# Expanded type wrappers in src subtable
+src: "{uword}"^esrc is dm=14 & drn=0; esrc { export esrc; }
+src: "{uhalf}"^esrc is dm=14 & drn=2; esrc { export esrc; }
+src: "{ubyte}"^esrc is dm=14 & drn=3; esrc { export esrc; }
+src: "{sword}"^esrc is dm=14 & drn=4; esrc { export esrc; }
+src: "{shalf}"^esrc is dm=14 & drn=6; esrc { export esrc; }
+src: "{sbyte}"^esrc is dm=14 & drn=7; esrc { export esrc; }
+
+# Expanded type wrappers in dst subtable
+dst: "{uword}"^edst is dm=14 & drn=0; edst { export edst; }
+dst: "{uhalf}"^edst is dm=14 & drn=2; edst { export edst; }
+dst: "{ubyte}"^edst is dm=14 & drn=3; edst { export edst; }
+dst: "{sword}"^edst is dm=14 & drn=4; edst { export edst; }
+dst: "{shalf}"^edst is dm=14 & drn=6; edst { export edst; }
+dst: "{sbyte}"^edst is dm=14 & drn=7; edst { export edst; }
+
+# Expanded type wrappers in ea subtable
+ea: "{uword}"^eea is dm=14 & drn=0; eea { export eea; }
+ea: "{uhalf}"^eea is dm=14 & drn=2; eea { export eea; }
+ea: "{ubyte}"^eea is dm=14 & drn=3; eea { export eea; }
+ea: "{sword}"^eea is dm=14 & drn=4; eea { export eea; }
+ea: "{shalf}"^eea is dm=14 & drn=6; eea { export eea; }
+ea: "{sbyte}"^eea is dm=14 & drn=7; eea { export eea; }
+
+# Wrapper subtables so instructions can refer to typed operands
+src1: src is src { local tmp:4 = src; export tmp; }
+src2: src is src { local tmp:4 = src; export tmp; }
+src3: src is src { local tmp:4 = src; export tmp; }
+wid:  src is src { local tmp:4 = src; export tmp; }
+off:  src is src { local tmp:4 = src; export tmp; }
+cnt:  src is src { local tmp:4 = src; export tmp; }
+
+# =====================================================================
+# Branch displacement subtables
+# =====================================================================
+
+# 8-bit signed displacement (relative to inst_start)
+bdisp8: target is bds [ target = inst_start + bds; ]
+{
+  export *:4 target;
+}
+
+# 16-bit LE signed displacement (relative to inst_start)
+bdisp16: target is hd_lo & hd_hi_s [ target = inst_start + hd_lo + (hd_hi_s << 8); ]
+{
+  export *:4 target;
+}
+
+# =====================================================================
+# Condition code subtable for branches
+# =====================================================================
+# bits 5-2 of opcode encode the condition
+
+cc: "GE"  is op25=0  { local tmp:1 = ($(Nflag) == 0) | ($(Zflag) == 1); export tmp; }
+cc: "G"   is op25=1  { local tmp:1 = ($(Nflag) == 0) & ($(Zflag) == 0); export tmp; }
+cc: "L"   is op25=2  { local tmp:1 = ($(Nflag) == 1) & ($(Zflag) == 0); export tmp; }
+cc: "LE"  is op25=3  { local tmp:1 = ($(Nflag) == 1) | ($(Zflag) == 1); export tmp; }
+cc: "GEU" is op25=4  { local tmp:1 = ($(Cflag) == 0); export tmp; }
+cc: "GU"  is op25=5  { local tmp:1 = ($(Cflag) == 0) & ($(Zflag) == 0); export tmp; }
+cc: "LU"  is op25=6  { local tmp:1 = ($(Cflag) == 1); export tmp; }
+cc: "LEU" is op25=7  { local tmp:1 = ($(Cflag) == 1) | ($(Zflag) == 1); export tmp; }
+cc: "VC"  is op25=8  { local tmp:1 = ($(Vflag) == 0); export tmp; }
+cc: "NE"  is op25=9  { local tmp:1 = ($(Zflag) == 0); export tmp; }
+cc: "VS"  is op25=10 { local tmp:1 = ($(Vflag) == 1); export tmp; }
+cc: "E"   is op25=11 { local tmp:1 = ($(Zflag) == 1); export tmp; }
+# 12 = NOP (handled separately)
+cc: "NE"  is op25=13 { local tmp:1 = ($(Zflag) == 0); export tmp; }
+# 14 = unconditional (handled separately)
+cc: "E"   is op25=15 { local tmp:1 = ($(Zflag) == 1); export tmp; }
+
+# Return condition names (different mnemonics, same conditions)
+ccr: "GEQ"  is op25=0  { local tmp:1 = ($(Nflag) == 0) | ($(Zflag) == 1); export tmp; }
+ccr: "GTR"  is op25=1  { local tmp:1 = ($(Nflag) == 0) & ($(Zflag) == 0); export tmp; }
+ccr: "LSS"  is op25=2  { local tmp:1 = ($(Nflag) == 1) & ($(Zflag) == 0); export tmp; }
+ccr: "LEQ"  is op25=3  { local tmp:1 = ($(Nflag) == 1) | ($(Zflag) == 1); export tmp; }
+ccr: "GEQU" is op25=4  { local tmp:1 = ($(Cflag) == 0); export tmp; }
+ccr: "GTRU" is op25=5  { local tmp:1 = ($(Cflag) == 0) & ($(Zflag) == 0); export tmp; }
+ccr: "LSSU" is op25=6  { local tmp:1 = ($(Cflag) == 1); export tmp; }
+ccr: "LEQU" is op25=7  { local tmp:1 = ($(Cflag) == 1) | ($(Zflag) == 1); export tmp; }
+ccr: "VC"   is op25=8  { local tmp:1 = ($(Vflag) == 0); export tmp; }
+ccr: "NEQU" is op25=9  { local tmp:1 = ($(Zflag) == 0); export tmp; }
+ccr: "VS"   is op25=10 { local tmp:1 = ($(Vflag) == 1); export tmp; }
+ccr: "EQLU" is op25=11 { local tmp:1 = ($(Zflag) == 1); export tmp; }
+ccr: "NEQ"  is op25=13 { local tmp:1 = ($(Zflag) == 0); export tmp; }
+ccr: "EQL"  is op25=15 { local tmp:1 = ($(Zflag) == 1); export tmp; }
+
+# =====================================================================
+# INSTRUCTIONS
+# =====================================================================
+
+# ----- Conditional branches (byte displacement) -----
+:B^cc^"B" bdisp8 is op67=1 & op1=1 & op0=1 & cc & op25!=12 & op25!=14; bdisp8
+{
+  if (cc != 0) goto bdisp8;
+}
+
+# ----- Conditional branches (halfword displacement) -----
+:B^cc^"H" bdisp16 is op67=1 & op1=1 & op0=0 & cc & op25!=12 & op25!=14; bdisp16
+{
+  if (cc != 0) goto bdisp16;
+}
+
+# ----- Conditional returns -----
+:R^ccr is op67=1 & op1=0 & op0=0 & ccr & op25!=12 & op25!=14
+{
+  if (ccr == 0) goto inst_next;
+  # RET semantics: restore AP and PC from stack
+  sp = sp - 4;
+  ap = *:4 sp;
+  sp = sp - 4;
+  local retaddr:4 = *:4 sp;
+  return [retaddr];
+}
+
+# ----- Unconditional branch (byte) -----
+:BRB bdisp8 is op=0x7B; bdisp8
+{
+  goto bdisp8;
+}
+
+# ----- Unconditional branch (halfword) -----
+:BRH bdisp16 is op=0x7A; bdisp16
+{
+  goto bdisp16;
+}
+
+# ----- NOP -----
+:NOP is op=0x70 { }
+
+# ----- NOP2 (2-byte NOP with padding byte) -----
+:NOP2 bd is op=0x73; bd { }
+
+# ----- NOP3 (3-byte NOP with padding halfword) -----
+:NOP3 val is op=0x72; hd_lo & hd_hi [ val = hd_lo | (hd_hi << 8); ] { }
+
+# ----- RSB (return from subroutine) -----
+:RSB is op=0x78
+{
+  sp = sp - 4;
+  local retaddr:4 = *:4 sp;
+  return [retaddr];
+}
+
+# ----- RET (return from CALL) -----
+:RET is op=0x08
+{
+  sp = sp - 4;
+  ap = *:4 sp;
+  sp = sp - 4;
+  local retaddr:4 = *:4 sp;
+  return [retaddr];
+}
+
+# ----- JMP -----
+:JMP ea is op=0x24; ea
+{
+  goto [ea];
+}
+
+# ----- JSB (jump to subroutine) -----
+:JSB ea is op=0x34; ea
+{
+  *:4 sp = inst_next;
+  sp = sp + 4;
+  call [ea];
+}
+
+# ----- BSBB (branch to subroutine, byte displacement) -----
+:BSBB bdisp8 is op=0x37; bdisp8
+{
+  *:4 sp = inst_next;
+  sp = sp + 4;
+  call bdisp8;
+}
+
+# ----- BSBH (branch to subroutine, halfword displacement) -----
+:BSBH bdisp16 is op=0x36; bdisp16
+{
+  *:4 sp = inst_next;
+  sp = sp + 4;
+  call bdisp16;
+}
+
+# ----- CALL -----
+# First operand is new AP value, second is target address
+ea1: ea is ea { export ea; }
+ea2: ea is ea { export ea; }
+:CALL ea1,ea2 is op=0x2C; ea1; ea2
+{
+  *:4 sp = inst_next;
+  sp = sp + 4;
+  *:4 sp = ap;
+  sp = sp + 4;
+  ap = ea1;
+  call [ea2];
+}
+
+# ----- BPT (breakpoint trap) -----
+define pcodeop breakpoint_trap;
+:BPT is op=0x2E
+{
+  breakpoint_trap();
+}
+
+# ----- WAIT (privileged) -----
+define pcodeop wait_for_interrupt;
+:WAIT is op=0x2F
+{
+  wait_for_interrupt();
+}
+
+# ----- CFLUSH (cache flush) -----
+define pcodeop cache_flush;
+:CFLUSH is op=0x27
+{
+  cache_flush();
+}
+
+# ----- MOVAW (move address word) -----
+:MOVAW ea,dst is op=0x04; ea; dst
+{
+  dst = ea;
+  setflags_logic(dst);
+}
+
+# ----- MOVW (move word) -----
+:MOVW src,dst is op=0x84; src; dst
+{
+  dst = src;
+  setflags_logic(dst);
+}
+
+# ----- MOVH (move halfword) -----
+:MOVH src,dst is op=0x86; src; dst
+{
+  local val:4 = src & 0xFFFF;
+  dst = val;
+  setflags_logic(val);
+}
+
+# ----- MOVB (move byte) -----
+:MOVB src,dst is op=0x87; src; dst
+{
+  local val:4 = src & 0xFF;
+  dst = val;
+  setflags_logic(val);
+}
+
+# ----- MOVTRW (move to register, privileged) -----
+:MOVTRW src,dst is op=0x0C; src; dst
+{
+  dst = src;
+}
+
+# ----- MCOMW (move complement word) -----
+:MCOMW src,dst is op=0x88; src; dst
+{
+  dst = ~src;
+  setflags_logic(dst);
+}
+
+# ----- MCOMH (move complement halfword) -----
+:MCOMH src,dst is op=0x8A; src; dst
+{
+  local val:4 = (~src) & 0xFFFF;
+  dst = val;
+  setflags_logic(val);
+}
+
+# ----- MCOMB (move complement byte) -----
+:MCOMB src,dst is op=0x8B; src; dst
+{
+  local val:4 = (~src) & 0xFF;
+  dst = val;
+  setflags_logic(val);
+}
+
+# ----- MNEGW (move negate word) -----
+:MNEGW src,dst is op=0x8C; src; dst
+{
+  dst = -src;
+  setflags_arith(dst);
+}
+
+# ----- MNEGH (move negate halfword) -----
+:MNEGH src,dst is op=0x8E; src; dst
+{
+  local val:4 = (-src) & 0xFFFF;
+  dst = val;
+  setflags_arith(val);
+}
+
+# ----- MNEGB (move negate byte) -----
+:MNEGB src,dst is op=0x8F; src; dst
+{
+  local val:4 = (-src) & 0xFF;
+  dst = val;
+  setflags_arith(val);
+}
+
+# ----- CLRW / CLRH / CLRB (clear) -----
+:CLRW dst is op=0x80; dst { dst = 0; setflags_arith(dst); }
+:CLRH dst is op=0x82; dst { dst = 0; setflags_arith(dst); }
+:CLRB dst is op=0x83; dst { dst = 0; setflags_arith(dst); }
+
+# ----- INCW / INCH / INCB (increment) -----
+:INCW dst is op=0x90; dst { dst = dst + 1; setflags_arith(dst); }
+:INCH dst is op=0x92; dst { dst = dst + 1; setflags_arith(dst); }
+:INCB dst is op=0x93; dst { dst = dst + 1; setflags_arith(dst); }
+
+# ----- DECW / DECH / DECB (decrement) -----
+:DECW dst is op=0x94; dst { dst = dst - 1; setflags_arith(dst); }
+:DECH dst is op=0x96; dst { dst = dst - 1; setflags_arith(dst); }
+:DECB dst is op=0x97; dst { dst = dst - 1; setflags_arith(dst); }
+
+# ----- ADDW2 / ADDH2 / ADDB2 (add 2-operand) -----
+:ADDW2 src,dst is op=0x9C; src; dst { dst = src + dst; setflags_arith(dst); }
+:ADDH2 src,dst is op=0x9E; src; dst { dst = src + dst; setflags_arith(dst); }
+:ADDB2 src,dst is op=0x9F; src; dst { dst = src + dst; setflags_arith(dst); }
+
+# ----- ADDW3 / ADDH3 / ADDB3 (add 3-operand) -----
+:ADDW3 src1,src2,dst is op=0xDC; src1; src2; dst { dst = src1 + src2; setflags_arith(dst); }
+:ADDH3 src1,src2,dst is op=0xDE; src1; src2; dst { dst = src1 + src2; setflags_arith(dst); }
+:ADDB3 src1,src2,dst is op=0xDF; src1; src2; dst { dst = src1 + src2; setflags_arith(dst); }
+
+# ----- SUBW2 / SUBH2 / SUBB2 (subtract 2-operand) -----
+:SUBW2 src,dst is op=0xBC; src; dst { dst = dst - src; setflags_arith(dst); }
+:SUBH2 src,dst is op=0xBE; src; dst { dst = dst - src; setflags_arith(dst); }
+:SUBB2 src,dst is op=0xBF; src; dst { dst = dst - src; setflags_arith(dst); }
+
+# ----- SUBW3 / SUBH3 / SUBB3 (subtract 3-operand) -----
+:SUBW3 src1,src2,dst is op=0xFC; src1; src2; dst { dst = src2 - src1; setflags_arith(dst); }
+:SUBH3 src1,src2,dst is op=0xFE; src1; src2; dst { dst = src2 - src1; setflags_arith(dst); }
+:SUBB3 src1,src2,dst is op=0xFF; src1; src2; dst { dst = src2 - src1; setflags_arith(dst); }
+
+# ----- MULW2 / MULH2 / MULB2 -----
+:MULW2 src,dst is op=0xA8; src; dst { dst = src * dst; setflags_arith(dst); }
+:MULH2 src,dst is op=0xAA; src; dst { dst = src * dst; setflags_arith(dst); }
+:MULB2 src,dst is op=0xAB; src; dst { dst = src * dst; setflags_arith(dst); }
+
+# ----- MULW3 / MULH3 / MULB3 -----
+:MULW3 src1,src2,dst is op=0xE8; src1; src2; dst { dst = src1 * src2; setflags_arith(dst); }
+:MULH3 src1,src2,dst is op=0xEA; src1; src2; dst { dst = src1 * src2; setflags_arith(dst); }
+:MULB3 src1,src2,dst is op=0xEB; src1; src2; dst { dst = src1 * src2; setflags_arith(dst); }
+
+# ----- DIVW2 / DIVH2 / DIVB2 -----
+:DIVW2 src,dst is op=0xAC; src; dst { dst = dst s/ src; setflags_arith(dst); }
+:DIVH2 src,dst is op=0xAE; src; dst { dst = dst s/ src; setflags_arith(dst); }
+:DIVB2 src,dst is op=0xAF; src; dst { dst = dst s/ src; setflags_arith(dst); }
+
+# ----- DIVW3 / DIVH3 / DIVB3 -----
+:DIVW3 src1,src2,dst is op=0xEC; src1; src2; dst { dst = src2 s/ src1; setflags_arith(dst); }
+:DIVH3 src1,src2,dst is op=0xEE; src1; src2; dst { dst = src2 s/ src1; setflags_arith(dst); }
+:DIVB3 src1,src2,dst is op=0xEF; src1; src2; dst { dst = src2 s/ src1; setflags_arith(dst); }
+
+# ----- MODW2 / MODH2 / MODB2 -----
+:MODW2 src,dst is op=0xA4; src; dst { dst = dst s% src; setflags_arith(dst); }
+:MODH2 src,dst is op=0xA6; src; dst { dst = dst s% src; setflags_arith(dst); }
+:MODB2 src,dst is op=0xA7; src; dst { dst = dst s% src; setflags_arith(dst); }
+
+# ----- MODW3 / MODH3 / MODB3 -----
+:MODW3 src1,src2,dst is op=0xE4; src1; src2; dst { dst = src2 s% src1; setflags_arith(dst); }
+:MODH3 src1,src2,dst is op=0xE6; src1; src2; dst { dst = src2 s% src1; setflags_arith(dst); }
+:MODB3 src1,src2,dst is op=0xE7; src1; src2; dst { dst = src2 s% src1; setflags_arith(dst); }
+
+# ----- ORW2 / ORH2 / ORB2 -----
+:ORW2 src,dst is op=0xB0; src; dst { dst = src | dst; setflags_logic(dst); }
+:ORH2 src,dst is op=0xB2; src; dst { dst = src | dst; setflags_logic(dst); }
+:ORB2 src,dst is op=0xB3; src; dst { dst = src | dst; setflags_logic(dst); }
+
+# ----- ORW3 / ORH3 / ORB3 -----
+:ORW3 src1,src2,dst is op=0xF0; src1; src2; dst { dst = src1 | src2; setflags_logic(dst); }
+:ORH3 src1,src2,dst is op=0xF2; src1; src2; dst { dst = src1 | src2; setflags_logic(dst); }
+:ORB3 src1,src2,dst is op=0xF3; src1; src2; dst { dst = src1 | src2; setflags_logic(dst); }
+
+# ----- XORW2 / XORH2 / XORB2 -----
+:XORW2 src,dst is op=0xB4; src; dst { dst = src ^ dst; setflags_logic(dst); }
+:XORH2 src,dst is op=0xB6; src; dst { dst = src ^ dst; setflags_logic(dst); }
+:XORB2 src,dst is op=0xB7; src; dst { dst = src ^ dst; setflags_logic(dst); }
+
+# ----- XORW3 / XORH3 / XORB3 -----
+:XORW3 src1,src2,dst is op=0xF4; src1; src2; dst { dst = src1 ^ src2; setflags_logic(dst); }
+:XORH3 src1,src2,dst is op=0xF6; src1; src2; dst { dst = src1 ^ src2; setflags_logic(dst); }
+:XORB3 src1,src2,dst is op=0xF7; src1; src2; dst { dst = src1 ^ src2; setflags_logic(dst); }
+
+# ----- ANDW2 / ANDH2 / ANDB2 -----
+:ANDW2 src,dst is op=0xB8; src; dst { dst = src & dst; setflags_logic(dst); }
+:ANDH2 src,dst is op=0xBA; src; dst { dst = src & dst; setflags_logic(dst); }
+:ANDB2 src,dst is op=0xBB; src; dst { dst = src & dst; setflags_logic(dst); }
+
+# ----- ANDW3 / ANDH3 / ANDB3 -----
+:ANDW3 src1,src2,dst is op=0xF8; src1; src2; dst { dst = src1 & src2; setflags_logic(dst); }
+:ANDH3 src1,src2,dst is op=0xFA; src1; src2; dst { dst = src1 & src2; setflags_logic(dst); }
+:ANDB3 src1,src2,dst is op=0xFB; src1; src2; dst { dst = src1 & src2; setflags_logic(dst); }
+
+# ----- TSTW / TSTH / TSTB (test) -----
+:TSTW src is op=0x28; src { setflags_logic(src); }
+:TSTH src is op=0x2A; src { setflags_logic(src); }
+:TSTB src is op=0x2B; src { setflags_logic(src); }
+
+# ----- BITW / BITH / BITB (bit test) -----
+:BITW src1,src2 is op=0x38; src1; src2 { local val:4 = src1 & src2; setflags_logic(val); }
+:BITH src1,src2 is op=0x3A; src1; src2 { local val:4 = src1 & src2; setflags_logic(val); }
+:BITB src1,src2 is op=0x3B; src1; src2 { local val:4 = src1 & src2; setflags_logic(val); }
+
+# ----- CMPW / CMPH / CMPB (compare: src2 - src1) -----
+:CMPW src1,src2 is op=0x3C; src1; src2 { local val:4 = src2 - src1; setflags_arith(val); }
+:CMPH src1,src2 is op=0x3E; src1; src2 { local val:4 = src2 - src1; setflags_arith(val); }
+:CMPB src1,src2 is op=0x3F; src1; src2 { local val:4 = src2 - src1; setflags_arith(val); }
+
+# ----- PUSHW (push word onto stack) -----
+:PUSHW src is op=0xA0; src
+{
+  *:4 sp = src;
+  sp = sp + 4;
+}
+
+# ----- POPW (pop word from stack) -----
+:POPW dst is op=0x20; dst
+{
+  sp = sp - 4;
+  dst = *:4 sp;
+}
+
+# ----- PUSHAW (push effective address onto stack) -----
+:PUSHAW ea is op=0xE0; ea
+{
+  *:4 sp = ea;
+  sp = sp + 4;
+}
+
+# ----- SAVE (save registers r3 through rN) -----
+# Operand is a register designator (mode=4)
+:SAVE src is op=0x10; src
+{
+  # Save registers r3..rN onto stack
+  # Simplified: just note the save operation
+  *:4 sp = r3; sp = sp + 4;
+  *:4 sp = r4; sp = sp + 4;
+  *:4 sp = r5; sp = sp + 4;
+  *:4 sp = r6; sp = sp + 4;
+  *:4 sp = r7; sp = sp + 4;
+  *:4 sp = r8; sp = sp + 4;
+  *:4 sp = fp; sp = sp + 4;
+}
+
+# ----- RESTORE (restore registers rN through r3) -----
+:RESTORE src is op=0x18; src
+{
+  sp = sp - 4; fp = *:4 sp;
+  sp = sp - 4; r8 = *:4 sp;
+  sp = sp - 4; r7 = *:4 sp;
+  sp = sp - 4; r6 = *:4 sp;
+  sp = sp - 4; r5 = *:4 sp;
+  sp = sp - 4; r4 = *:4 sp;
+  sp = sp - 4; r3 = *:4 sp;
+}
+
+# ----- SWAPWI / SWAPHI / SWAPBI (swap interlocked) -----
+:SWAPWI ea is op=0x1C; ea
+{
+  local addr:4 = ea;
+  local old:4 = *:4 addr;
+  *:4 addr = r0;
+  r0 = old;
+  setflags_logic(r0);
+}
+
+:SWAPHI ea is op=0x1E; ea
+{
+  local addr:4 = ea;
+  local old:4 = zext(*:2 addr);
+  *:2 addr = r0:2;
+  r0 = old;
+  setflags_logic(r0);
+}
+
+:SWAPBI ea is op=0x1F; ea
+{
+  local addr:4 = ea;
+  local old:4 = zext(*:1 addr);
+  *:1 addr = r0:1;
+  r0 = old;
+  setflags_logic(r0);
+}
+
+# ----- ALSW3 (arithmetic left shift word, 3-op) -----
+:ALSW3 cnt,src,dst is op=0xC0; cnt; src; dst
+{
+  local shift:4 = cnt & 0x1F;
+  dst = src << shift;
+  setflags_shift(dst);
+}
+
+# ----- ARSW3 / ARSH3 / ARSB3 (arithmetic right shift, 3-op) -----
+:ARSW3 cnt,src,dst is op=0xC4; cnt; src; dst
+{
+  local shift:4 = cnt & 0x1F;
+  dst = src s>> shift;
+  setflags_shift(dst);
+}
+
+:ARSH3 cnt,src,dst is op=0xC6; cnt; src; dst
+{
+  local shift:4 = cnt & 0x1F;
+  dst = src s>> shift;
+  setflags_shift(dst);
+}
+
+:ARSB3 cnt,src,dst is op=0xC7; cnt; src; dst
+{
+  local shift:4 = cnt & 0x1F;
+  dst = src s>> shift;
+  setflags_shift(dst);
+}
+
+# ----- LLSW3 / LLSH3 / LLSB3 (logical left shift, 3-op) -----
+:LLSW3 cnt,src,dst is op=0xD0; cnt; src; dst
+{
+  local shift:4 = cnt & 0x1F;
+  dst = src << shift;
+  setflags_shift(dst);
+}
+
+:LLSH3 cnt,src,dst is op=0xD2; cnt; src; dst
+{
+  local shift:4 = cnt & 0x1F;
+  dst = src << shift;
+  setflags_shift(dst);
+}
+
+:LLSB3 cnt,src,dst is op=0xD3; cnt; src; dst
+{
+  local shift:4 = cnt & 0x1F;
+  dst = src << shift;
+  setflags_shift(dst);
+}
+
+# ----- LRSW3 (logical right shift word, 3-op) -----
+:LRSW3 cnt,src,dst is op=0xD4; cnt; src; dst
+{
+  local shift:4 = cnt & 0x1F;
+  dst = src >> shift;
+  setflags_shift(dst);
+}
+
+# ----- ROTW (rotate word, 3-op) -----
+define pcodeop rotate_left;
+:ROTW cnt,src,dst is op=0xD8; cnt; src; dst
+{
+  local shift:4 = cnt & 0x1F;
+  dst = (src << shift) | (src >> (32 - shift));
+  setflags_shift(dst);
+}
+
+# ----- INSFW / INSFH / INSFB (insert field, 4-op: width,offset,src,dst) -----
+define pcodeop insert_field;
+:INSFW wid,off,src,dst is op=0xC8; wid; off; src; dst
+{
+  dst = insert_field(wid, off, src, dst);
+}
+
+:INSFH wid,off,src,dst is op=0xCA; wid; off; src; dst
+{
+  dst = insert_field(wid, off, src, dst);
+}
+
+:INSFB wid,off,src,dst is op=0xCB; wid; off; src; dst
+{
+  dst = insert_field(wid, off, src, dst);
+}
+
+# ----- EXTFW / EXTFH / EXTFB (extract field, 4-op: width,offset,src,dst) -----
+define pcodeop extract_field;
+:EXTFW wid,off,src3,dst is op=0xCC; wid; off; src3; dst
+{
+  dst = extract_field(wid, off, src3);
+  setflags_logic(dst);
+}
+
+:EXTFH wid,off,src3,dst is op=0xCE; wid; off; src3; dst
+{
+  dst = extract_field(wid, off, src3);
+  setflags_logic(dst);
+}
+
+:EXTFB wid,off,src3,dst is op=0xCF; wid; off; src3; dst
+{
+  dst = extract_field(wid, off, src3);
+  setflags_logic(dst);
+}
+
+# ----- Coprocessor instructions -----
+# SPOPRD, SPOPD2, SPOPRT, SPOPT2, SPOPWD, SPOPWT, SPOPRS, SPOPS2, SPOP, SPOPWS
+define pcodeop coprocessor_op;
+
+:SPOPRD copid,src is op=0x02; cop_b0 & cop_b1 & cop_b2 & cop_b3; src
+  [ copid = cop_b0 | (cop_b1 << 8) | (cop_b2 << 16) | (cop_b3 << 24); ]
+{
+  local id:4 = copid;
+  coprocessor_op(id, src);
+}
+
+:SPOPD2 copid,src,dst is op=0x03; cop_b0 & cop_b1 & cop_b2 & cop_b3; src; dst
+  [ copid = cop_b0 | (cop_b1 << 8) | (cop_b2 << 16) | (cop_b3 << 24); ]
+{
+  local id:4 = copid;
+  dst = coprocessor_op(id, src);
+}
+
+:SPOPRT copid,src is op=0x06; cop_b0 & cop_b1 & cop_b2 & cop_b3; src
+  [ copid = cop_b0 | (cop_b1 << 8) | (cop_b2 << 16) | (cop_b3 << 24); ]
+{
+  local id:4 = copid;
+  coprocessor_op(id, src);
+}
+
+:SPOPT2 copid,src,dst is op=0x07; cop_b0 & cop_b1 & cop_b2 & cop_b3; src; dst
+  [ copid = cop_b0 | (cop_b1 << 8) | (cop_b2 << 16) | (cop_b3 << 24); ]
+{
+  local id:4 = copid;
+  dst = coprocessor_op(id, src);
+}
+
+:SPOP copid is op=0x32; cop_b0 & cop_b1 & cop_b2 & cop_b3
+  [ copid = cop_b0 | (cop_b1 << 8) | (cop_b2 << 16) | (cop_b3 << 24); ]
+{
+  local id:4 = copid;
+  coprocessor_op(id);
+}
+
+:SPOPWD copid,dst is op=0x13; cop_b0 & cop_b1 & cop_b2 & cop_b3; dst
+  [ copid = cop_b0 | (cop_b1 << 8) | (cop_b2 << 16) | (cop_b3 << 24); ]
+{
+  local id:4 = copid;
+  dst = coprocessor_op(id);
+}
+
+:SPOPWT copid,dst is op=0x17; cop_b0 & cop_b1 & cop_b2 & cop_b3; dst
+  [ copid = cop_b0 | (cop_b1 << 8) | (cop_b2 << 16) | (cop_b3 << 24); ]
+{
+  local id:4 = copid;
+  dst = coprocessor_op(id);
+}
+
+:SPOPRS copid,src is op=0x22; cop_b0 & cop_b1 & cop_b2 & cop_b3; src
+  [ copid = cop_b0 | (cop_b1 << 8) | (cop_b2 << 16) | (cop_b3 << 24); ]
+{
+  local id:4 = copid;
+  coprocessor_op(id, src);
+}
+
+:SPOPS2 copid,src,dst is op=0x23; cop_b0 & cop_b1 & cop_b2 & cop_b3; src; dst
+  [ copid = cop_b0 | (cop_b1 << 8) | (cop_b2 << 16) | (cop_b3 << 24); ]
+{
+  local id:4 = copid;
+  dst = coprocessor_op(id, src);
+}
+
+:SPOPWS copid,dst is op=0x33; cop_b0 & cop_b1 & cop_b2 & cop_b3; dst
+  [ copid = cop_b0 | (cop_b1 << 8) | (cop_b2 << 16) | (cop_b3 << 24); ]
+{
+  local id:4 = copid;
+  dst = coprocessor_op(id);
+}
+
+# ----- EXTOP (external operation) -----
+:EXTOP bd is op=0x14; bd
+{
+  coprocessor_op(bd:1);
+}
+
+# ----- Two-byte instructions (0x30 prefix) -----
+
+define pcodeop move_version;
+:MVERNO is op=0x30; op2=0x09
+{
+  move_version();
+}
+
+define pcodeop enable_virtual_jump;
+:ENBVJMP is op=0x30; op2=0x0D
+{
+  enable_virtual_jump();
+}
+
+define pcodeop disable_virtual_jump;
+:DISVJMP is op=0x30; op2=0x13
+{
+  disable_virtual_jump();
+  goto [r0];
+}
+
+define pcodeop move_block_word;
+:MOVBLW is op=0x30; op2=0x19
+{
+  move_block_word();
+}
+
+define pcodeop string_end;
+:STREND is op=0x30; op2=0x1F
+{
+  string_end();
+}
+
+define pcodeop interrupt_acknowledge;
+:INTACK is op=0x30; op2=0x2F
+{
+  r0 = interrupt_acknowledge();
+}
+
+define pcodeop string_copy;
+:STRCPY is op=0x30; op2=0x35
+{
+  string_copy();
+}
+
+# RETG (return from gate)
+:RETG is op=0x30; op2=0x45
+{
+  # Complex gate return - simplified
+  sp = sp - 4;
+  local retaddr:4 = *:4 sp;
+  return [retaddr];
+}
+
+# GATE (gate, process-level call)
+define pcodeop gate_call;
+:GATE is op=0x30; op2=0x61
+{
+  gate_call();
+}
+
+# CALLPS (call process, privileged)
+define pcodeop call_process;
+:CALLPS is op=0x30; op2=0xAC
+{
+  call_process();
+}
+
+# RETPS (return from process, privileged)
+define pcodeop return_process;
+:RETPS is op=0x30; op2=0xC8
+{
+  return_process();
+}

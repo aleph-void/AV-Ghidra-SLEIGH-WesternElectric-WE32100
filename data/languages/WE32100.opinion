@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<opinions>
+  <constraint loader="Binary" compilerSpecID="default">
+    <constraint primary="32100" processor="WE32100" endian="big" size="32" />
+  </constraint>
+</opinions>

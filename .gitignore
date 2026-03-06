@@ -1,0 +1,7 @@
+dist/
+data/languages/*.sla
+*.class
+*.pyc
+__pycache__/
+.gradle/
+build/
