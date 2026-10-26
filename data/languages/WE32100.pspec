@@ -40,9 +40,4 @@
     <symbol name="IPL14_PCBP"     address="ram:0xC8" entry="false"/>
     <symbol name="IPL15_PCBP"     address="ram:0xCC" entry="false"/>
   </default_symbols>
-
-  <default_memory_blocks>
-    <memory_block name="vectors" start_address="ram:0x0" length="0x200"
-                  initialized="false" mode="r"/>
-  </default_memory_blocks>
 </processor_spec>
