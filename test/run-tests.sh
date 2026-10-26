@@ -27,8 +27,8 @@ for a in "$@"; do if [[ $a == --real ]]; then REAL=1; else ARGS+=("$a"); fi; don
 W=$(readlink -m "${ARGS[0]:-${TMPDIR:-/tmp}/we32100-tests}")
 mkdir -p "$W"
 UNIDASM=${UNIDASM:-$(command -v unidasm || true)}
-: "${ASL:=$(command -v asl || true)}"
-: "${P2BIN:=$(command -v p2bin || true)}"
+: "${ASL:=$(command -v asl || echo "$HOME/.cache/ghidra-rare-scratch/tools/asl/bin/asl")}"
+: "${P2BIN:=$(command -v p2bin || echo "$HOME/.cache/ghidra-rare-scratch/tools/asl/bin/p2bin")}"
 export ASL P2BIN UNIDASM GHIDRA_INSTALL_DIR
 fail=0
 LANGID=WE32100:BE:32:default

@@ -15,7 +15,7 @@ import shutil
 import subprocess
 import sys
 
-ASL = os.environ.get('ASL', shutil.which('asl') or os.path.expanduser('~/.cache/ghidra-rare-scratch/tools/asl/bin/asl'))
+ASL = os.environ.get('ASL') or shutil.which('asl') or (os.path.expanduser('~/.cache/ghidra-rare-scratch/tools/asl/bin/asl'))
 
 REGS = ['%r0', '%r1', '%r2', '%r3', '%r4', '%r5', '%r6', '%r7', '%r8', '%fp', '%ap', '%sp', '%pcbp', '%isp']
 LITS = ['&0', '&1', '&5', '&63', '&-1', '&-16']

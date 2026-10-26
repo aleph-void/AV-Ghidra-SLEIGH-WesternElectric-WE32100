@@ -22,8 +22,8 @@ import emu_cases  # noqa: E402
 
 BASE = 0x1000
 STRIDE = 0x400
-ASL = os.environ.get('ASL', shutil.which('asl') or os.path.expanduser('~/.cache/ghidra-rare-scratch/tools/asl/bin/asl'))
-P2BIN = os.environ.get('P2BIN', shutil.which('p2bin') or os.path.expanduser('~/.cache/ghidra-rare-scratch/tools/asl/bin/p2bin'))
+ASL = os.environ.get('ASL') or shutil.which('asl') or (os.path.expanduser('~/.cache/ghidra-rare-scratch/tools/asl/bin/asl'))
+P2BIN = os.environ.get('P2BIN') or shutil.which('p2bin') or os.path.expanduser('~/.cache/ghidra-rare-scratch/tools/asl/bin/p2bin')
 
 
 def main():
