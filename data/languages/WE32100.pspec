@@ -3,6 +3,15 @@
 <processor_spec>
   <programcounter register="pc"/>
 
+  <!-- The default instruction context has et = 5 (sword): the tables of PUSHW and POPW, which accept no
+       {type} prefix, only have entries for that type, so that their common pattern is satisfied when the
+       instruction is matched, before the instruction sets its own default type. -->
+  <context_data>
+    <context_set space="ram">
+      <set name="et" val="5"/>
+    </context_set>
+  </context_data>
+
   <!-- WE32100 Reset Sequence (from manual, confirmed via SIMH):
        1. Read word at physical address 0x80 -> PCBP register
        2. Read PCB[PCBP+0] -> PSW

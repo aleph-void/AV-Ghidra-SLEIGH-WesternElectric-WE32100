@@ -165,7 +165,8 @@ def gen_src_tables():
     emit()
     for role in 'abc':
         tab = f's{role}'
-        for K in TY:
+        # the first operand can only have the opcode's default type (ub, sh, sw) unless it carries a prefix
+        for K in (('ub', 'sh', 'sw') if role == 'a' else TY):
             extra = {'a': f'ota = {int(sgn(K))};', 'b': f'otb = {int(sgn(K))};', 'c': ''}[role]
             for (disp, pat, ac, body) in rv_entries(K, extra):
                 ctor(tab, disp, pat, ac, body)
@@ -200,11 +201,10 @@ def dst_entries(K, rmw, mem_only=False, reg_ok=True):
 
 def gen_src0_table():
     # PUSHW: word source, no type prefix allowed
-    # (all types are generated so that the table has no pattern in common that would be hoisted into the
-    # instruction's own pattern and be tested before the instruction has set its default type)
-    for K in TY:
-        for (disp, pat, ac, body) in rv_entries(K):
-            ctor('sa0', disp, pat, ac, body)
+    # (the common pattern et = 5 of this table is tested when the instruction is matched, before the
+    # instruction has set its default type: the processor spec makes sword the default context value)
+    for (disp, pat, ac, body) in rv_entries('sw'):
+        ctor('sa0', disp, pat, ac, body)
     emit()
 
 
@@ -222,11 +222,10 @@ def gen_dst_tables():
                  ['export %sx;' % pre] if rmw else [])
         emit()
     # no-prefix variants: POPW (register, %psw or memory) and the memory-only SWAP
-    for K in TY:
-        for (disp, pat, ac, body) in dst_entries(K, False):
-            ctor('dwr0', disp, pat, ac, body)
+    for (disp, pat, ac, body) in dst_entries('sw', False):
+        ctor('dwr0', disp, pat, ac, body)
     emit()
-    for K in TY:
+    for K in ('ub', 'sh', 'sw'):
         for (disp, pat, ac, body) in dst_entries(K, True, mem_only=True):
             ctor('dmod0', disp, pat, ac, body)
     emit()
@@ -561,7 +560,6 @@ def gen_misc_flag_tables():
     ctor('fl_pushw', '', 'spsw = 1', '', ['local nf:1 = 0;'])
     ctor('fl_pushw', '', 'spsw = 0', '', ['local a:4 = FA;', 'NF = (a s< 0);', 'ZF = (a == 0);', 'CF = 0;', 'VF = 0;'])
     emit()
-    ctor('fl_swap', '', 'spsw = 1', '', ['local nf:1 = 0;'])
     ctor('fl_swap', '', 'spsw = 0', '', ['NF = (r0 s< 0);', 'ZF = (r0 == 0);', 'CF = 0;', 'VF = 0;'])
     emit()
 
