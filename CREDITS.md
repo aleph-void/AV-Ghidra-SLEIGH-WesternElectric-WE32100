@@ -9,7 +9,7 @@ changes are listed after them.
 | | |
 |---|---|
 | Source | [fletto2/ghidra-we32100](https://github.com/fletto2/ghidra-we32100), commit `075edda` ("Initial release of WE 32100 (Bellmac 32) Ghidra processor module") |
-| Ghidra-Rare fork | [aleph-void/ghidra-we32100](https://github.com/aleph-void/ghidra-we32100), branch `ghidra-rare` |
+| Ghidra-Rare fork | [aleph-void/AV-Ghidra-SLEIGH-WesternElectric-WE32100](https://github.com/aleph-void/AV-Ghidra-SLEIGH-WesternElectric-WE32100), branch `ghidra-rare` |
 | License | MIT (`LICENSE`, unchanged: "Copyright (c) 2026 asmlogic"); the Ghidra-Rare additions are under the same license |
 | Original author | fletto2 (GitHub login; git author name `fletto2`, copyright holder and `extension.properties` author `asmlogic`): the original WE 32100 language definition and project |
 
